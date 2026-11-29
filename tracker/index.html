@@ -1348,20 +1348,36 @@ async function addStatement(file, kind){
 // Autosave of the statement review on this device, so a reload or a closed tab does not lose it.
 // Nothing reaches Transactions until Save. Cleared on Save, Clear All, or when the last file is removed.
 const stmtKey = pid => 'tracker.statement-review.' + pid;
+// The review is kept on this device at once, and in the statement_drafts table shortly after,
+// so it can be picked up on another device. Last save wins if two devices edit at the same time.
+let stmtSyncTimer = null;
 function impPersist(){
   if (!S.stmt) return;
-  try { localStorage.setItem(stmtKey(S.stmt.pid), JSON.stringify({savedAt: new Date().toISOString(), files: S.stmt.files, rows: S.stmt.rows})); } catch (e) {}
+  const pid = S.stmt.pid;
+  const body = {savedAt: new Date().toISOString(), files: S.stmt.files, rows: S.stmt.rows};
+  try { localStorage.setItem(stmtKey(pid), JSON.stringify(body)); } catch (e) {}
+  clearTimeout(stmtSyncTimer);
+  stmtSyncTimer = setTimeout(async () => {
+    const res = await sb.from('statement_drafts').upsert({project_id: pid, data: body, updated_at: body.savedAt});
+    if (res && res.error) toast('Could not sync the statement review to the database. It is still saved on this device.', true);
+  }, 600);
 }
 function impClearPersisted(pid){
+  clearTimeout(stmtSyncTimer);
   try { localStorage.removeItem(stmtKey(pid)); } catch (e) {}
+  sb.from('statement_drafts').delete().eq('project_id', pid).then(() => {}, () => {});
 }
-function impRestore(P){
-  let saved = null;
-  try { saved = JSON.parse(localStorage.getItem(stmtKey(P.project.id)) || 'null'); } catch (e) { saved = null; }
-  if (!saved || !Array.isArray(saved.rows) || !saved.rows.length) return null;
-  const imp = {pid: P.project.id, files: saved.files || [], rows: saved.rows};
-  impRefresh(P, imp);
-  return {imp, savedAt: saved.savedAt};
+// Returns the newer of the database copy and the device copy, or null.
+async function impLoadDraft(P){
+  let fromDb = null, fromDevice = null;
+  try {
+    const res = await sb.from('statement_drafts').select('data').eq('project_id', P.project.id).maybeSingle();
+    if (res && !res.error && res.data) fromDb = res.data.data;
+  } catch (e) {}
+  try { fromDevice = JSON.parse(localStorage.getItem(stmtKey(P.project.id)) || 'null'); } catch (e) {}
+  const pick = [fromDb, fromDevice].filter(x => x && Array.isArray(x.rows) && x.rows.length);
+  if (!pick.length) return null;
+  return pick.sort((a, b) => (a.savedAt || '') < (b.savedAt || '') ? 1 : -1)[0];
 }
 
 // Sort, filter and search for the review table. Kept in state so it survives redraws.
@@ -1478,12 +1494,19 @@ function statementsView(P, imp){
 }
 function renderStatements(P){
   const y = window.scrollY;
-  if (!S.stmt || S.stmt.pid !== P.project.id){
-    const back = impRestore(P);
-    if (back){
-      S.stmt = back.imp;
-      toast(`Restored your unsaved statement review from ${new Date(back.savedAt).toLocaleString()}. Nothing has been saved to Transactions.`);
-    }
+  if ((!S.stmt || S.stmt.pid !== P.project.id) && S.stmtChecked !== P.project.id){
+    // First visit for this project: look for a saved review, then draw the page.
+    S.stmtChecked = P.project.id;
+    $('#main').innerHTML = '<p class="small muted">Loading…</p>';
+    impLoadDraft(P).then(saved => {
+      if (saved && (!S.stmt || S.stmt.pid !== P.project.id)){
+        S.stmt = {pid: P.project.id, files: saved.files || [], rows: saved.rows};
+        impRefresh(P, S.stmt);
+        toast(`Restored your unsaved statement review from ${new Date(saved.savedAt).toLocaleString()}. Nothing has been saved to Transactions.`);
+      }
+      if (/\/statements/.test(location.hash)) renderStatements(P);
+    });
+    return;
   }
   const imp = S.stmt && S.stmt.pid === P.project.id ? S.stmt : null;
   $('#main').innerHTML = (imp ? statementsView(P, imp) : statementsView(P, {files: [], rows: []})) + `
