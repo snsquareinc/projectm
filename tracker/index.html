@@ -414,6 +414,9 @@ dialog.sheet form{display:flex;flex-direction:column;gap:14px;padding:18px}
 .stmt-chip select{font:inherit;font-size:12px;padding:2px 4px;border:1px solid var(--line);border-radius:6px}
 .stmt-kind{font-size:10px;font-weight:700;letter-spacing:.5px;color:var(--teal)}
 .stmt-foot{display:flex;justify-content:flex-end;margin-top:10px}
+.imp-tools{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:0 0 10px}
+.imp-tools select,.imp-tools input{font:inherit;font-size:13px;padding:4px 8px;border:1px solid var(--line);border-radius:6px;background:#fff}
+.imp-tools input{min-width:220px}
 </style>
 </head>
 <body>
@@ -1341,6 +1344,42 @@ async function addStatement(file, kind){
   S.stmt = imp;
   renderStatements(P);
 }
+// Sort, filter and search for the review table. Kept in state so it survives redraws.
+function impViewState(){
+  if (!S.stmtView) S.stmtView = {sort: 'date-desc', filter: 'all', q: ''};
+  return S.stmtView;
+}
+// Row numbers (into imp.rows) that the table shows, in the chosen order.
+function impVisible(imp){
+  const v = impViewState();
+  const q = v.q.trim().toLowerCase();
+  const idx = imp.rows.map((r, i) => i).filter(i => {
+    const r = imp.rows[i];
+    if (q && !r.desc.toLowerCase().includes(q)) return false;
+    switch (v.filter){
+      case 'checked': return r.include;
+      case 'unchecked': return !r.include;
+      case 'needs': return !r.skip && !r.err && !(r.div && r.task);
+      case 'dupe': return r.dupe;
+      case 'skipped': return r.skip;
+      default: return true;
+    }
+  });
+  const d = i => imp.rows[i].date || '';
+  if (v.sort === 'date-asc') idx.sort((a, b) => (d(a) < d(b) ? -1 : d(a) > d(b) ? 1 : a - b));
+  if (v.sort === 'date-desc') idx.sort((a, b) => (d(a) > d(b) ? -1 : d(a) < d(b) ? 1 : a - b));
+  return idx;
+}
+// Redraws the table rows for the current sort, filter and search.
+function impRenderBody(){
+  if (!S.stmt) return;
+  const body = document.getElementById('impBody');
+  if (body){
+    const rows = impVisible(S.stmt).map(i => impRowHtml(S.stmt.rows[i], i)).join('');
+    body.innerHTML = rows || `<tr><td colspan="8" class="small muted" style="padding:14px">No rows match.</td></tr>`;
+  }
+  impTotals();
+}
 function impSummaryText(imp){
   const ready = impReady(imp);
   const total = ready.reduce((a, r) => a + r.amt, 0);
@@ -1356,7 +1395,7 @@ function impTotals(){
   if (sum) sum.textContent = impSummaryText(S.stmt);
   const all = document.getElementById('impAll');
   if (all){
-    const pool = S.stmt.rows.filter(r => !r.skip && !r.err && !r.dupe);
+    const pool = impVisible(S.stmt).map(i => S.stmt.rows[i]).filter(r => !r.skip && !r.err && !r.dupe);
     const on = pool.filter(r => r.include).length;
     all.checked = pool.length > 0 && on === pool.length;
     all.indeterminate = on > 0 && on < pool.length;
@@ -1367,7 +1406,8 @@ function impTotals(){
 }
 // Redraws only the table rows, not the page.
 function impRefreshRows(){
-  document.querySelectorAll('#impTbl tbody tr').forEach((tr, i) => {
+  document.querySelectorAll('#impBody tr[data-i]').forEach(tr => {
+    const i = +tr.dataset.i;
     const r = S.stmt && S.stmt.rows[i];
     if (r) tr.outerHTML = impRowHtml(r, i);
   });
@@ -1386,12 +1426,19 @@ function statementsView(P, imp){
       ${f.split ? '' : `<label class="small">Charges as <select data-file="${f.id}" aria-label="Charges show as"><option value="pos" ${f.sign === 'pos' ? 'selected' : ''}>positive</option><option value="neg" ${f.sign === 'neg' ? 'selected' : ''}>negative</option></select></label>`}
       <button class="icon-btn" data-act="stmt-remove" data-id="${f.id}" title="Remove this file" aria-label="Remove ${esc(f.name)}">×</button>
     </span>`).join('');
+  const v = impViewState();
+  const opt = (val, label, cur) => `<option value="${val}" ${cur === val ? 'selected' : ''}>${label}</option>`;
   const body = imp.rows.length
     ? `<div class="small muted" id="impSummary" style="margin:0 0 10px">${impSummaryText(imp)}</div>
+      <div class="imp-tools">
+        <label class="small">Sort <select id="impSort" aria-label="Sort rows">${opt('date-desc', 'Date, newest first', v.sort)}${opt('date-asc', 'Date, oldest first', v.sort)}${opt('file', 'File order', v.sort)}</select></label>
+        <label class="small">Show <select id="impFilter" aria-label="Show rows">${opt('all', 'All rows', v.filter)}${opt('checked', 'Checked', v.filter)}${opt('unchecked', 'Not checked', v.filter)}${opt('needs', 'Needs division and task', v.filter)}${opt('dupe', 'Already entered', v.filter)}${opt('skipped', 'Credits or payments', v.filter)}</select></label>
+        <input type="search" id="impSearch" value="${esc(v.q)}" placeholder="Search description" aria-label="Search description">
+      </div>
       <div class="card tx-wrap" style="padding:0;overflow-x:auto">
         <table class="sheet-tbl tx-tbl" id="impTbl">
-          <thead><tr><th class="ctr"><input type="checkbox" id="impAll" data-imp="all" aria-label="Check all rows that can be saved" title="Check or uncheck all rows that can be saved (duplicates are left alone)"></th><th>Date</th><th>Description</th><th class="r">Amount</th><th>Expense Classification</th><th>Task</th><th>Paid To</th><th>Status</th></tr></thead>
-          <tbody>${imp.rows.map(impRowHtml).join('')}</tbody>
+          <thead><tr><th class="ctr"><input type="checkbox" id="impAll" data-imp="all" aria-label="Check all rows shown that can be saved" title="Check or uncheck all rows shown that can be saved (duplicates are left alone)"></th><th>Date</th><th>Description</th><th class="r">Amount</th><th>Expense Classification</th><th>Task</th><th>Paid To</th><th>Status</th></tr></thead>
+          <tbody id="impBody">${impVisible(imp).map(i => impRowHtml(imp.rows[i], i)).join('')}</tbody>
         </table>
       </div>`
     : `<div class="card" style="padding:18px;max-width:640px"><p style="margin:0">Upload a statement to start. Each charge is listed for you to categorize. Nothing is saved until you press Save to Transactions.</p></div>`;
@@ -3146,10 +3193,16 @@ document.addEventListener('change', async e => {
     if (f){ f.sign = t.value; impRefresh(S.proj, S.stmt); renderStatements(S.proj); }
     return;
   }
+  if (t.id === 'impSort' || t.id === 'impFilter'){
+    const v = impViewState();
+    if (t.id === 'impSort') v.sort = t.value; else v.filter = t.value;
+    impRenderBody();
+    return;
+  }
   if (!t.closest || !t.closest('#impTbl') || !S.stmt) return;
   if (t.id === 'impAll'){
     // Like select-all in an inbox: applies to rows that can be saved. Duplicates stay unchecked unless checked one by one.
-    S.stmt.rows.forEach(x => { if (!x.skip && !x.err && !x.dupe){ x.include = t.checked; x.touched = true; } });
+    impVisible(S.stmt).forEach(i => { const x = S.stmt.rows[i]; if (!x.skip && !x.err && !x.dupe){ x.include = t.checked; x.touched = true; } });
     impRefreshRows();
     return;
   }
@@ -3166,7 +3219,14 @@ document.addEventListener('change', async e => {
   impPropagate(S.stmt, r, field, t.value);
   impRefreshRows();
 });
-document.addEventListener('input', keepDraft);
+document.addEventListener('input', e => {
+  if (e.target.id === 'impSearch' && S.stmt){
+    impViewState().q = e.target.value;
+    impRenderBody();
+    return;
+  }
+  keepDraft(e);
+});
 document.addEventListener('change', keepDraft);
 document.addEventListener('focusin', e => {
   const t = e.target;
