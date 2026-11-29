@@ -1354,6 +1354,13 @@ function impTotals(){
   const ready = impReady(S.stmt);
   const sum = document.getElementById('impSummary');
   if (sum) sum.textContent = impSummaryText(S.stmt);
+  const all = document.getElementById('impAll');
+  if (all){
+    const pool = S.stmt.rows.filter(r => !r.skip && !r.err && !r.dupe);
+    const on = pool.filter(r => r.include).length;
+    all.checked = pool.length > 0 && on === pool.length;
+    all.indeterminate = on > 0 && on < pool.length;
+  }
   const btn = document.getElementById('impSaveBtn');
   // Enabled once anything is checked, so a row missing its task gets the explanation instead of a dead button.
   if (btn){ btn.textContent = `Save ${ready.length} to Transactions`; btn.disabled = !S.stmt.rows.some(r => r.include && !r.skip && !r.err); }
@@ -1383,7 +1390,7 @@ function statementsView(P, imp){
     ? `<div class="small muted" id="impSummary" style="margin:0 0 10px">${impSummaryText(imp)}</div>
       <div class="card tx-wrap" style="padding:0;overflow-x:auto">
         <table class="sheet-tbl tx-tbl" id="impTbl">
-          <thead><tr><th class="ctr">Save</th><th>Date</th><th>Description</th><th class="r">Amount</th><th>Expense Classification</th><th>Task</th><th>Paid To</th><th>Status</th></tr></thead>
+          <thead><tr><th class="ctr"><input type="checkbox" id="impAll" data-imp="all" aria-label="Check all rows that can be saved" title="Check or uncheck all rows that can be saved (duplicates are left alone)"></th><th>Date</th><th>Description</th><th class="r">Amount</th><th>Expense Classification</th><th>Task</th><th>Paid To</th><th>Status</th></tr></thead>
           <tbody>${imp.rows.map(impRowHtml).join('')}</tbody>
         </table>
       </div>`
@@ -1405,8 +1412,8 @@ function renderStatements(P){
   const y = window.scrollY;
   const imp = S.stmt && S.stmt.pid === P.project.id ? S.stmt : null;
   $('#main').innerHTML = (imp ? statementsView(P, imp) : statementsView(P, {files: [], rows: []})) + `
-    <input type="file" id="stmtCsvIn" accept=".csv,text/csv" hidden>
-    <input type="file" id="stmtPdfIn" accept="application/pdf,.pdf" hidden>`;
+    <input type="file" id="stmtCsvIn" accept=".csv,text/csv" multiple hidden>
+    <input type="file" id="stmtPdfIn" accept="application/pdf,.pdf" multiple hidden>`;
   window.scrollTo(0, y);
 }
 
@@ -3124,11 +3131,14 @@ document.addEventListener('keydown', e => {
 document.addEventListener('change', async e => {
   const t = e.target;
   if (t.id === 'stmtCsvIn' || t.id === 'stmtPdfIn'){
-    const f = t.files[0];
+    const files = [...t.files];
     t.value = '';
-    if (!f || !S.proj) return;
-    try { await addStatement(f, t.id === 'stmtCsvIn' ? 'CSV' : 'PDF'); }
-    catch (err) { toast(msg(err), true); }
+    if (!files.length || !S.proj) return;
+    // Each selected file is read in turn and becomes its own chip. A file that fails is reported and the rest still load.
+    for (const f of files){
+      try { await addStatement(f, t.id === 'stmtCsvIn' ? 'CSV' : 'PDF'); }
+      catch (err) { toast(`${f.name}: ${msg(err)}`, true); }
+    }
     return;
   }
   if (t.dataset.file && S.stmt && t.closest('.stmt-files')){
@@ -3137,6 +3147,12 @@ document.addEventListener('change', async e => {
     return;
   }
   if (!t.closest || !t.closest('#impTbl') || !S.stmt) return;
+  if (t.id === 'impAll'){
+    // Like select-all in an inbox: applies to rows that can be saved. Duplicates stay unchecked unless checked one by one.
+    S.stmt.rows.forEach(x => { if (!x.skip && !x.err && !x.dupe){ x.include = t.checked; x.touched = true; } });
+    impRefreshRows();
+    return;
+  }
   const r = S.stmt.rows[+t.closest('tr[data-i]').dataset.i];
   if (t.dataset.imp === 'include'){ r.include = t.checked; r.touched = true; impTotals(); return; }
   const field = t.dataset.imp;
