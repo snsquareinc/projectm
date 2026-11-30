@@ -420,6 +420,9 @@ dialog.sheet form{display:flex;flex-direction:column;gap:14px;padding:18px}
 .imp-tools{display:flex;gap:12px;align-items:center;flex-wrap:wrap;margin:0 0 10px}
 .imp-tools select,.imp-tools input{font:inherit;font-size:13px;padding:4px 8px;border:1px solid var(--line);border-radius:6px;background:#fff}
 .imp-tools input{min-width:220px}
+.imp-missing td{background:var(--amber-bg)}
+.imp-missing td:first-child{box-shadow:inset 4px 0 0 var(--amber)}
+.imp-missing select{border-color:var(--amber)}
 </style>
 </head>
 <body>
@@ -1399,9 +1402,11 @@ function impStatus(r){
   if (!r.div || !r.task) return ['Needs division and task', 'b-warn'];
   return ['Ready', 'b-ok'];
 }
+// A checked row that still has no division or task cannot be saved yet.
+const impNeedsCat = r => !!(r.include && !r.skip && !r.err && !(r.div && r.task));
 function impRowHtml(r, i){
   const [label, cls] = impStatus(r);
-  return `<tr class="tx-edit ${r.skip || r.dupe ? 'tx-unc' : ''}" data-i="${i}">
+  return `<tr class="tx-edit ${r.skip || r.dupe ? 'tx-unc' : ''} ${impNeedsCat(r) ? 'imp-missing' : ''}" data-i="${i}">
     <td class="ctr"><input type="checkbox" data-imp="include" ${r.include ? 'checked' : ''} ${r.skip ? 'disabled' : ''} aria-label="Save this row"></td>
     <td>${r.date ? fmtDate(r.date) : '—'}</td>
     <td>${esc(r.desc)}</td>
@@ -1625,7 +1630,12 @@ async function impSave(){
   const selected = imp.rows.filter(r => r.include && !r.skip && !r.err);
   if (!selected.length) throw new Error('Nothing is selected to save.');
   const missing = selected.filter(r => !(r.div && r.task));
-  if (missing.length) throw new Error(`${missing.length} selected row${missing.length === 1 ? '' : 's'} need a division and task. Categorize ${missing.length === 1 ? 'it' : 'them'} or uncheck ${missing.length === 1 ? 'it' : 'them'}.`);
+  if (missing.length){
+    impRefreshRows();
+    const first = missing[0];
+    document.querySelector('#impBody tr.imp-missing')?.scrollIntoView({block: 'center', behavior: 'smooth'});
+    throw new Error(`${missing.length} selected row${missing.length === 1 ? '' : 's'} ${missing.length === 1 ? 'needs' : 'need'} a division and task (highlighted in amber${missing.length === 1 ? '' : ', first: ' + first.date + ' ' + first.desc}). Choose them or uncheck ${missing.length === 1 ? 'it' : 'them'}.`);
+  }
   const rows = selected;
   const payRow = (r, lineId) => ({
     project_id: P.project.id, vendor_id: r.vendor || null, budget_line_id: lineId,
@@ -3381,7 +3391,12 @@ document.addEventListener('change', async e => {
     return;
   }
   const r = S.stmt.rows[+t.closest('tr[data-i]').dataset.i];
-  if (t.dataset.imp === 'include'){ r.include = t.checked; r.touched = true; impTotals(); return; }
+  if (t.dataset.imp === 'include'){
+    r.include = t.checked; r.touched = true;
+    const tr = t.closest('tr[data-i]');
+    if (tr) tr.outerHTML = impRowHtml(r, +tr.dataset.i);
+    impTotals(); return;
+  }
   const field = t.dataset.imp;
   if (t.value === '__new'){
     toast('Add the contractor or task first in the Transactions table, then import again.', true);
