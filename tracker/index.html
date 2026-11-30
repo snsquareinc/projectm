@@ -1151,9 +1151,9 @@ function txRowHtml(r, no){
     <td class="ctr tx-no">${no}</td>
     <td><input type="date" data-f="date" value="${r.p.pay_date || ''}" aria-label="Date"></td>
     <td><input type="text" class="money r" data-f="amount" value="${fmtInput(r.amt)}" aria-label="Amount"></td>
-    <td><select data-f="div" aria-label="Expense classification (division)"><option value="">Choose A Division</option>${divOptions(r.div)}</select></td>
-    <td><select data-f="task" aria-label="Task">${taskOptions(r.div, r.p.budget_line_id || '')}</select></td>
-    <td><select data-f="vendor" aria-label="Paid to">${vendorOptions(r.p.vendor_id || '')}</select></td>
+    <td><select data-f="div" data-lazy="1" aria-label="Expense classification (division)"><option value="${esc(r.div)}" selected>${esc(r.div ? divName(r.div) : 'Choose A Division')}</option></select></td>
+    <td><select data-f="task" data-lazy="1" aria-label="Task"><option value="${esc(r.p.budget_line_id || '')}" selected>${esc(r.line ? r.task : (r.div ? 'Choose A Task' : 'Choose Division First'))}</option></select></td>
+    <td><select data-f="vendor" data-lazy="1" aria-label="Paid to"><option value="${esc(r.p.vendor_id || '')}" selected>${esc(r.p.vendor_id ? (r.vendor || 'Contractor') : 'No Contractor')}</option></select></td>
     <td><select data-f="method" aria-label="Method">${methods.map(m => `<option ${m === r.method ? 'selected' : ''}>${esc(m)}</option>`).join('')}</select></td>
     <td><input data-f="ref" value="${esc(r.ref)}" aria-label="Check number"></td>
     <td class="ctr"><button class="icon-btn ${r.notes ? 'has' : ''}" data-act="edit-notes" data-id="${r.p.id}" title="${r.notes ? 'Edit notes' : 'Add notes'}" aria-label="${r.notes ? 'Edit notes' : 'Add notes'}">${ICON_NOTE}</button></td>
@@ -1164,6 +1164,18 @@ function txRowHtml(r, no){
     <td class="ctr"><button class="icon-btn" data-act="delete-payment" data-id="${r.p.id}" title="Delete transaction" aria-label="Delete transaction">${ICON_TRASH}</button></td>
   </tr>`;
 }
+// A row's dropdowns hold only their current choice until the row is opened, so a long list
+// does not build thousands of options up front.
+function fillLazySelect(sel){
+  if (!sel || !sel.dataset.lazy) return;
+  delete sel.dataset.lazy;
+  const cur = sel.value;
+  if (sel.dataset.f === 'div') fillSelect(sel, '<option value="">Choose A Division</option>' + divOptions(cur), cur);
+  else if (sel.dataset.f === 'task') fillSelect(sel, taskOptions(sel.closest('tr').querySelector('[data-f=div]').value, cur), cur);
+  else if (sel.dataset.f === 'vendor') fillSelect(sel, vendorOptions(cur), cur);
+}
+document.addEventListener('pointerdown', e => { if (e.target.tagName === 'SELECT' && e.target.closest('#txRows')) fillLazySelect(e.target); }, true);
+document.addEventListener('focusin', e => { if (e.target.tagName === 'SELECT' && e.target.closest('#txRows')) fillLazySelect(e.target); });
 function txFill(P){
   const rows = txSorted(P);
   const sum = $('#txSummary');
@@ -2713,8 +2725,8 @@ function refreshTxSelects(except){
   document.querySelectorAll('#txRows tr').forEach(tr => {
     if (tr === except) return;
     const v = tr.querySelector('[data-f=vendor]'), t = tr.querySelector('[data-f=task]');
-    if (v) fillSelect(v, vendorOptions(), v.value);
-    if (t) fillSelect(t, taskOptions(tr.querySelector('[data-f=div]').value), t.value);
+    if (v && !v.dataset.lazy) fillSelect(v, vendorOptions(), v.value);
+    if (t && !t.dataset.lazy) fillSelect(t, taskOptions(tr.querySelector('[data-f=div]').value), t.value);
   });
   refreshDraftSelects();
 }
