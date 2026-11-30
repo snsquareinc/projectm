@@ -1342,8 +1342,44 @@ async function addStatement(file, kind){
   imp.rows.push(...added);
   impPrepare(P, imp, added);
   S.stmt = imp;
+  impPersist();
   renderStatements(P);
 }
+// Autosave of the statement review on this device, so a reload or a closed tab does not lose it.
+// Nothing reaches Transactions until Save. Cleared on Save, Clear All, or when the last file is removed.
+const stmtKey = pid => 'tracker.statement-review.' + pid;
+// The review is kept on this device at once, and in the statement_drafts table shortly after,
+// so it can be picked up on another device. Last save wins if two devices edit at the same time.
+let stmtSyncTimer = null;
+function impPersist(){
+  if (!S.stmt) return;
+  const pid = S.stmt.pid;
+  const body = {savedAt: new Date().toISOString(), files: S.stmt.files, rows: S.stmt.rows};
+  try { localStorage.setItem(stmtKey(pid), JSON.stringify(body)); } catch (e) {}
+  clearTimeout(stmtSyncTimer);
+  stmtSyncTimer = setTimeout(async () => {
+    const res = await sb.from('statement_drafts').upsert({project_id: pid, data: body, updated_at: body.savedAt});
+    if (res && res.error) toast('Could not sync the statement review to the database. It is still saved on this device.', true);
+  }, 600);
+}
+function impClearPersisted(pid){
+  clearTimeout(stmtSyncTimer);
+  try { localStorage.removeItem(stmtKey(pid)); } catch (e) {}
+  sb.from('statement_drafts').delete().eq('project_id', pid).then(() => {}, () => {});
+}
+// Returns the newer of the database copy and the device copy, or null.
+async function impLoadDraft(P){
+  let fromDb = null, fromDevice = null;
+  try {
+    const res = await sb.from('statement_drafts').select('data').eq('project_id', P.project.id).maybeSingle();
+    if (res && !res.error && res.data) fromDb = res.data.data;
+  } catch (e) {}
+  try { fromDevice = JSON.parse(localStorage.getItem(stmtKey(P.project.id)) || 'null'); } catch (e) {}
+  const pick = [fromDb, fromDevice].filter(x => x && Array.isArray(x.rows) && x.rows.length);
+  if (!pick.length) return null;
+  return pick.sort((a, b) => (a.savedAt || '') < (b.savedAt || '') ? 1 : -1)[0];
+}
+
 // Sort, filter and search for the review table. Kept in state so it survives redraws.
 function impViewState(){
   if (!S.stmtView) S.stmtView = {sort: 'date-desc', filter: 'all', q: ''};
@@ -1390,6 +1426,7 @@ function impSummaryText(imp){
 // Updates the totals and the save button without redrawing the page, so the scroll position stays put.
 function impTotals(){
   if (!S.stmt) return;
+  impPersist();
   const ready = impReady(S.stmt);
   const sum = document.getElementById('impSummary');
   if (sum) sum.textContent = impSummaryText(S.stmt);
@@ -1457,6 +1494,20 @@ function statementsView(P, imp){
 }
 function renderStatements(P){
   const y = window.scrollY;
+  if ((!S.stmt || S.stmt.pid !== P.project.id) && S.stmtChecked !== P.project.id){
+    // First visit for this project: look for a saved review, then draw the page.
+    S.stmtChecked = P.project.id;
+    $('#main').innerHTML = '<p class="small muted">Loading…</p>';
+    impLoadDraft(P).then(saved => {
+      if (saved && (!S.stmt || S.stmt.pid !== P.project.id)){
+        S.stmt = {pid: P.project.id, files: saved.files || [], rows: saved.rows};
+        impRefresh(P, S.stmt);
+        toast(`Restored your unsaved statement review from ${new Date(saved.savedAt).toLocaleString()}. Nothing has been saved to Transactions.`);
+      }
+      if (/\/statements/.test(location.hash)) renderStatements(P);
+    });
+    return;
+  }
   const imp = S.stmt && S.stmt.pid === P.project.id ? S.stmt : null;
   $('#main').innerHTML = (imp ? statementsView(P, imp) : statementsView(P, {files: [], rows: []})) + `
     <input type="file" id="stmtCsvIn" accept=".csv,text/csv" multiple hidden>
@@ -1495,6 +1546,7 @@ async function impSave(){
     });
   }
   check(await sb.from('payments').insert(payload));
+  impClearPersisted(P.project.id);
   S.stmt = null;
   toast(`Saved ${payload.length} card transaction${payload.length === 1 ? '' : 's'} to Transactions.`);
   await render();
@@ -3149,10 +3201,10 @@ const actions = {
     const imp = S.stmt;
     imp.files = imp.files.filter(f => f.id !== id);
     imp.rows = imp.rows.filter(r => r.fileId !== id);
-    if (!imp.files.length) S.stmt = null;
+    if (!imp.files.length){ S.stmt = null; impClearPersisted(S.proj.project.id); } else impPersist();
     renderStatements(S.proj);
   },
-  'imp-cancel': () => { if (confirm('Remove all uploaded statements and your categories? Nothing has been saved.')){ S.stmt = null; renderStatements(S.proj); } },
+  'imp-cancel': () => { if (confirm('Remove all uploaded statements and your categories? Nothing has been saved.')){ impClearPersisted(S.proj.project.id); S.stmt = null; renderStatements(S.proj); } },
   'imp-save': () => impSave()
 };
 
@@ -3190,7 +3242,7 @@ document.addEventListener('change', async e => {
   }
   if (t.dataset.file && S.stmt && t.closest('.stmt-files')){
     const f = S.stmt.files.find(x => x.id === t.dataset.file);
-    if (f){ f.sign = t.value; impRefresh(S.proj, S.stmt); renderStatements(S.proj); }
+    if (f){ f.sign = t.value; impRefresh(S.proj, S.stmt); impPersist(); renderStatements(S.proj); }
     return;
   }
   if (t.id === 'impSort' || t.id === 'impFilter'){
