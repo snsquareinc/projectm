@@ -24,6 +24,9 @@
 body{margin:0;background:var(--bg);color:var(--ink);font:15px/1.45 Inter,system-ui,-apple-system,"Segoe UI",Roboto,sans-serif;min-height:100vh;-webkit-text-size-adjust:100%}
 button,input,select,textarea{font:inherit;color:inherit}
 .num{font-variant-numeric:tabular-nums;white-space:nowrap}
+.offline-bar{position:fixed;left:0;right:0;bottom:0;z-index:50;background:var(--amber-bg);color:var(--amber-ink);border-top:1px solid var(--line);padding:8px 14px;font-size:13px;text-align:center}
+.offline-bar[hidden]{display:none}
+.pending-note{background:var(--amber-bg);color:var(--amber-ink);border-radius:10px;padding:10px 12px;margin-bottom:12px;font-size:13px}
 .muted{color:var(--muted)} .small{font-size:12px} .bad{color:var(--rose-ink)} .warnText{color:var(--amber-ink)}
 
 /* Header and navigation */
@@ -531,6 +534,69 @@ function toast(text, bad = false){
 
 function check(res){ if (res.error) throw res.error; return res.data; }
 
+// ---------- Offline support ----------
+// A copy of the library and of each project is kept on this device after every successful load,
+// so the app can still show them with no connection. Card saves made offline wait in a queue
+// and are sent when the connection returns.
+const isNetErr = e => !navigator.onLine || /Failed to fetch|NetworkError|Load failed|network request/i.test(msg(e));
+function cacheSet(key, v){ try { localStorage.setItem('tracker.cache.' + key, JSON.stringify({at: new Date().toISOString(), v})); } catch (e) {} }
+function cacheGet(key){ try { const x = JSON.parse(localStorage.getItem('tracker.cache.' + key) || 'null'); return x ? x.v : null; } catch (e) { return null; } }
+const PENDING_KEY = 'tracker.pending-ops';
+function pendingOps(){ try { return JSON.parse(localStorage.getItem(PENDING_KEY) || '[]'); } catch (e) { return []; } }
+function savePendingOps(list){
+  try { localStorage.setItem(PENDING_KEY, JSON.stringify(list)); }
+  catch (e) { toast('This device is out of storage space, so the change could not be kept offline.', true); }
+}
+function queueOp(op){
+  const list = pendingOps();
+  list.push({...op, id: Date.now() + '-' + Math.random().toString(36).slice(2, 8), at: new Date().toISOString()});
+  savePendingOps(list);
+}
+function removeOp(id){ savePendingOps(pendingOps().filter(o => o.id !== id)); }
+function pendingNotice(pid){
+  const n = pendingOps().filter(o => o.pid === pid && o.type === 'insert').reduce((s, o) => s + o.payload.length, 0);
+  return n ? `<div class="pending-note">${n} card transaction${n === 1 ? ' is' : 's are'} saved on this device and waiting to go to Transactions. ${navigator.onLine ? 'Sending now.' : 'They will be sent when you reconnect.'}</div>` : '';
+}
+let flushing = false;
+// Sends queued work in order. Stops at the first failure so nothing is sent out of order.
+async function flushPending(){
+  if (flushing || !navigator.onLine || !session) return;
+  flushing = true;
+  let sent = 0;
+  try {
+    for (const op of pendingOps()){
+      try {
+        if (op.type === 'insert') await sendQueuedInsert(op);
+        else if (op.type === 'draftDelete' && !(S.stmt && S.stmt.pid === op.pid)) check(await sb.from('statement_drafts').delete().eq('project_id', op.pid));
+        removeOp(op.id); sent++;
+      } catch (e){
+        if (!isNetErr(e)) toast(`A queued save could not be sent: ${msg(e)}. It stays on this device.`, true);
+        break;
+      }
+    }
+  } finally { flushing = false; }
+  if (sent){
+    toast(`Sent ${sent} saved change${sent === 1 ? '' : 's'} to the database.`);
+    if (!/\/statements/.test(location.hash) && /\/project/.test(location.hash)) await render();
+  }
+  if (S.stmt) impPersist();
+  return sent;
+}
+// Adds only the rows that are not already in Transactions, so a retry never saves a row twice.
+async function sendQueuedInsert(op){
+  const pid = op.payload[0].project_id;
+  const have = check(await sb.from('payments').select('pay_date, amount, notes').eq('project_id', pid).eq('method', 'Card'));
+  const key = (d, a, n) => `${d}|${num(a)}|${(n || '').trim()}`;
+  const counts = {};
+  have.forEach(p => { const k = key(p.pay_date, p.amount, p.notes); counts[k] = (counts[k] || 0) + 1; });
+  const todo = op.payload.filter(p => {
+    const k = key(p.pay_date, p.amount, p.notes);
+    if (counts[k] > 0){ counts[k]--; return false; }
+    return true;
+  });
+  if (todo.length) check(await sb.from('payments').insert(todo));
+}
+
 // Certificate of insurance status for one vendor on one project
 function latestInsMap(rows){
   const m = {};
@@ -553,14 +619,22 @@ const coiBadge = st => `<span class="badge ${COI_BADGE[st][0]}">${COI_BADGE[st][
 
 // ---------- Library (global) ----------
 async function loadLibrary(){
-  const [d, s] = await Promise.all([
-    sb.from('library_divisions').select('*').eq('retired', false).order('code'),
-    sb.from('library_subtasks').select('*').order('code')
-  ]);
-  // Retired sub-tasks stay in the name lookup, so budget lines that use them still show their names.
-  const all = check(s);
-  setLibrary(check(d), all.filter(x => !x.retired));
-  S.subMap = Object.fromEntries(all.map(x => [x.code, x]));
+  try {
+    const [d, s] = await Promise.all([
+      sb.from('library_divisions').select('*').eq('retired', false).order('code'),
+      sb.from('library_subtasks').select('*').order('code')
+    ]);
+    // Retired sub-tasks stay in the name lookup, so budget lines that use them still show their names.
+    const all = check(s), divs = check(d);
+    setLibrary(divs, all.filter(x => !x.retired));
+    S.subMap = Object.fromEntries(all.map(x => [x.code, x]));
+    cacheSet('library', {divs, all});
+  } catch (e) {
+    const c = cacheGet('library');
+    if (!c || !isNetErr(e)) throw e;
+    setLibrary(c.divs, c.all.filter(x => !x.retired));
+    S.subMap = Object.fromEntries(c.all.map(x => [x.code, x]));
+  }
 }
 
 // Remember which divisions are open in the Library, so saving an edit does not collapse them.
@@ -633,7 +707,19 @@ async function renderProjects(){
 }
 
 // ---------- Project shell ----------
+// Loads a project from the database and keeps a copy on this device. With no connection, shows that copy.
 async function loadProject(id){
+  try {
+    await fetchProject(id);
+    cacheSet('project.' + id, {vendors: S.vendors, proj: {...S.proj, assignedIds: [...S.proj.assignedIds]}});
+  } catch (e) {
+    const c = cacheGet('project.' + id);
+    if (!c || !isNetErr(e)) throw e;
+    S.vendors = c.vendors;
+    S.proj = {...c.proj, assignedIds: new Set(c.proj.assignedIds)};
+  }
+}
+async function fetchProject(id){
   const [p, l, pay, pv, ins, v, tk] = await Promise.all([
     sb.from('projects').select('*').eq('id', id).single(),
     sb.from('project_lines').select('*').eq('project_id', id).order('created_at'),
@@ -1359,13 +1445,17 @@ function impPersist(){
   clearTimeout(stmtSyncTimer);
   stmtSyncTimer = setTimeout(async () => {
     const res = await sb.from('statement_drafts').upsert({project_id: pid, data: body, updated_at: body.savedAt});
-    if (res && res.error) toast('Could not sync the statement review to the database. It is still saved on this device.', true);
-  }, 600);
+    // Offline, the copy on this device is kept and the shared copy is sent again when the connection returns.
+    if (res && res.error && !isNetErr(res.error)) toast('Could not sync the statement review to the database. It is still saved on this device.', true);  }, 600);
 }
 function impClearPersisted(pid){
   clearTimeout(stmtSyncTimer);
   try { localStorage.removeItem(stmtKey(pid)); } catch (e) {}
-  sb.from('statement_drafts').delete().eq('project_id', pid).then(() => {}, () => {});
+  // If the shared copy cannot be removed now, it is removed when the connection returns.
+  if (!navigator.onLine){ queueOp({type: 'draftDelete', pid}); return; }
+  sb.from('statement_drafts').delete().eq('project_id', pid).then(res => {
+    if (res && res.error) queueOp({type: 'draftDelete', pid});
+  }, () => queueOp({type: 'draftDelete', pid}));
 }
 // Returns the newer of the database copy and the device copy, or null.
 async function impLoadDraft(P){
@@ -1509,7 +1599,7 @@ function renderStatements(P){
     return;
   }
   const imp = S.stmt && S.stmt.pid === P.project.id ? S.stmt : null;
-  $('#main').innerHTML = (imp ? statementsView(P, imp) : statementsView(P, {files: [], rows: []})) + `
+  $('#main').innerHTML = pendingNotice(P.project.id) + (imp ? statementsView(P, imp) : statementsView(P, {files: [], rows: []})) + `
     <input type="file" id="stmtCsvIn" accept=".csv,text/csv" multiple hidden>
     <input type="file" id="stmtPdfIn" accept="application/pdf,.pdf" multiple hidden>`;
   window.scrollTo(0, y);
@@ -1537,19 +1627,51 @@ async function impSave(){
   const missing = selected.filter(r => !(r.div && r.task));
   if (missing.length) throw new Error(`${missing.length} selected row${missing.length === 1 ? '' : 's'} need a division and task. Categorize ${missing.length === 1 ? 'it' : 'them'} or uncheck ${missing.length === 1 ? 'it' : 'them'}.`);
   const rows = selected;
-  const payload = [];
-  for (const r of rows){
-    const lineId = r.div && r.task ? (await resolveLineId(P, r.task, r.div)).lineId : null;
-    payload.push({
-      project_id: P.project.id, vendor_id: r.vendor || null, budget_line_id: lineId,
-      pay_date: r.date, amount: r.amt, method: 'Card', reference: '', invoice_number: '', notes: r.desc
-    });
+  const payRow = (r, lineId) => ({
+    project_id: P.project.id, vendor_id: r.vendor || null, budget_line_id: lineId,
+    pay_date: r.date, amount: r.amt, method: 'Card', reference: '', invoice_number: '', notes: r.desc
+  });
+  // Rows that use a budget line the project already has can be saved with no connection.
+  const offlineIds = rows.map(r => findLineId(P, r.task, r.div));
+  const canQueue = offlineIds.every(Boolean);
+  let queued = !navigator.onLine;
+  if (queued && !canQueue) throw new Error('You are offline. Rows that use a new budget line need a connection. Reconnect and save again.');
+  if (!queued){
+    try {
+      const payload = [];
+      for (const r of rows){
+        const lineId = r.div && r.task ? (await resolveLineId(P, r.task, r.div)).lineId : null;
+        payload.push(payRow(r, lineId));
+      }
+      check(await sb.from('payments').insert(payload));
+      toast(`Saved ${payload.length} card transaction${payload.length === 1 ? '' : 's'} to Transactions.`);
+    } catch (e) {
+      if (!isNetErr(e)) throw e;
+      if (!canQueue) throw new Error('The connection dropped before these rows were saved. Reconnect and save again.');
+      queued = true;
+    }
   }
-  check(await sb.from('payments').insert(payload));
+  if (queued){
+    queueOp({type: 'insert', pid: P.project.id, payload: rows.map((r, i) => payRow(r, offlineIds[i]))});
+    toast(`No connection. ${rows.length} card transaction${rows.length === 1 ? ' is' : 's are'} saved on this device and will go to Transactions when you reconnect.`);
+  }
   impClearPersisted(P.project.id);
   S.stmt = null;
-  toast(`Saved ${payload.length} card transaction${payload.length === 1 ? '' : 's'} to Transactions.`);
   await render();
+  if (queued) flushPending();
+}
+// The budget line id for a line the project already has, or null. Never writes to the database.
+function findLineId(P, value, div){
+  const v = (value || '').trim();
+  if (!div || !v) return null;
+  const hit = P.lines.find(l => l.id === v && l.division_code === div);
+  if (hit) return hit.id;
+  if (v.startsWith('lib:')){
+    const code = v.slice(4);
+    const ex = P.lines.find(l => l.subtask_code === code && l.division_code === div);
+    return ex ? ex.id : null;
+  }
+  return null;
 }
 
 // ---------- Draws (bank funding requests) ----------
@@ -3663,6 +3785,7 @@ let rendering = 0;
 async function render(){
   if (!session) return;
   const r = route();
+  try { localStorage.setItem('tracker.lastRoute', location.hash); } catch (e) {}
   setNav(r);
   const token = ++rendering;
   $('#main').innerHTML = '<p class="muted" style="text-align:center;padding:30px 0">Loading…</p>';
@@ -3678,6 +3801,17 @@ async function render(){
   }
 }
 window.addEventListener('hashchange', render);
+
+// Connection status: a bar while offline, and queued saves are sent as soon as the connection returns.
+document.body.insertAdjacentHTML('beforeend', '<div id="offlineBar" class="offline-bar" hidden>You are offline. Card statement work and saves stay on this device and are sent when you reconnect.</div>');
+function setOnlineState(){
+  document.getElementById('offlineBar').hidden = navigator.onLine;
+  if (navigator.onLine && session) flushPending();
+}
+window.addEventListener('online', setOnlineState);
+window.addEventListener('offline', setOnlineState);
+// Retry queued work now and then, in case a request failed without the browser noticing the drop.
+setInterval(() => { if (navigator.onLine && pendingOps().length) flushPending(); }, 30000);
 
 // ---------- Sign in and session ----------
 $('#loginForm').addEventListener('submit', async e => {
@@ -3707,10 +3841,12 @@ sb.auth.onAuthStateChange((event, s) => {
 async function startApp(s){
   if (!s){ showSignedIn(false); return; }
   showSignedIn(true);
+  setOnlineState();
   try {
     await loadLibrary();
-    if (!location.hash) location.hash = '#/projects';
+    if (!location.hash) location.hash = (!navigator.onLine && localStorage.getItem('tracker.lastRoute')) || '#/projects';
     await render();
+    flushPending();
   } catch (e) {
     $('#main').innerHTML = `<div class="notice bad">Could not load: ${esc(msg(e))}</div>`;
   }
