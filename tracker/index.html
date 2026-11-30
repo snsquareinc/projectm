@@ -1672,7 +1672,7 @@ async function impSave(){
         payload.push(payRow(r, lineId));
       }
       check(await sb.from('payments').insert(payload));
-      toast(`Saved ${payload.length} card transaction${payload.length === 1 ? '' : 's'} to Transactions.`);
+      toast(`Saved ${payload.length} card transaction${payload.length === 1 ? '' : 's'} to ${P.project.name}.`);
     } catch (e) {
       if (!isNetErr(e)) throw e;
       if (!canQueue) throw new Error('The connection dropped before these rows were saved. Reconnect and save again.');
@@ -2801,7 +2801,7 @@ async function saveDraft(){
   try {
     const out = await savePaymentRecord(S.proj, d);
     S.txDraft = {};
-    toast(out);
+    toast(`${out} Saved to ${S.proj.project.name}.`);
     await render();
     document.querySelector('#txDraftBody [data-d=amount]')?.focus();
   } catch (e) { toast(msg(e), true); }
