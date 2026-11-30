@@ -734,10 +734,16 @@ async function fetchProject(id){
   ]);
   const pays = check(pay);
   const ids = pays.map(x => x.id);
-  const receipts = ids.length ? check(await sb.from('payment_receipts').select('*').in('payment_id', ids).order('created_at')) : [];
-  const drawRows = check(await sb.from('draws').select('*').eq('project_id', id).order('draw_number'));
+  // Receipts, draws and photos do not depend on each other, so they load together.
+  const [rec, dr, ph] = await Promise.all([
+    ids.length ? sb.from('payment_receipts').select('*').in('payment_id', ids).order('created_at') : {data: [], error: null},
+    sb.from('draws').select('*').eq('project_id', id).order('draw_number'),
+    sb.from('project_photos').select('*').eq('project_id', id).order('taken_on', {ascending: false}).order('created_at', {ascending: false})
+  ]);
+  const receipts = check(rec);
+  const drawRows = check(dr);
   const drawLines = drawRows.length ? check(await sb.from('draw_lines').select('*').in('draw_id', drawRows.map(d => d.id))) : [];
-  const photos = check(await sb.from('project_photos').select('*').eq('project_id', id).order('taken_on', {ascending: false}).order('created_at', {ascending: false}));
+  const photos = check(ph);
   S.vendors = check(v);
   S.proj = {
     project: check(p),
@@ -3803,7 +3809,9 @@ async function render(){
   try { localStorage.setItem('tracker.lastRoute', location.hash); } catch (e) {}
   setNav(r);
   const token = ++rendering;
-  $('#main').innerHTML = '<p class="muted" style="text-align:center;padding:30px 0">Loading…</p>';
+  // Refreshing the project you are already on keeps the current page in view until the new data arrives.
+  const sameProject = r.view === 'project' && S.proj && S.proj.project.id === r.id;
+  if (!sameProject) $('#main').innerHTML = '<p class="muted" style="text-align:center;padding:30px 0">Loading…</p>';
   try {
     if (r.view === 'projects') await renderProjects();
     else if (r.view === 'project') await renderProject(r);
