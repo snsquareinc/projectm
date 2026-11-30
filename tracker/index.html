@@ -755,6 +755,7 @@ async function fetchProject(id){
     photos,
     assignedIds: new Set(check(pv).map(x => x.vendor_id)),
     insMap: latestInsMap(check(ins)),
+    insAll: check(ins),
     tasks: tk.error ? [] : (tk.data || []),
     tasksError: tk.error ? tk.error.message : ''
   };
@@ -1672,7 +1673,7 @@ async function impSave(){
         payload.push(payRow(r, lineId));
       }
       check(await sb.from('payments').insert(payload));
-      toast(`Saved ${payload.length} card transaction${payload.length === 1 ? '' : 's'} to Transactions.`);
+      toast(`Saved ${payload.length} card transaction${payload.length === 1 ? '' : 's'} to ${P.project.name}.`);
     } catch (e) {
       if (!isNetErr(e)) throw e;
       if (!canQueue) throw new Error('The connection dropped before these rows were saved. Reconnect and save again.');
@@ -2124,12 +2125,14 @@ function renderFiles(P){
     return {path: r.path, name: r.filename || 'Receipt', kind: 'Receipt', date: p.pay_date || '',
       sub: `${p.pay_date ? fmtDate(p.pay_date) : ''} · ${(p.vendors && p.vendors.name) || 'No contractor'} · ${money(p.amount)}`};
   });
-  const cois = Object.values(P.insMap).filter(r => r.file_path).map(r => {
+  // Every certificate uploaded for this project is kept, so older ones can still be found (grouped by contractor, newest first).
+  const cois = (P.insAll || []).filter(r => r.file_path).map(r => {
     const v = S.vendors.find(x => x.id === r.vendor_id);
-    return {path: r.file_path, name: 'Insurance certificate', kind: 'COI', date: r.expires_on || '',
-      sub: `${v ? v.name : 'Contractor'}${r.expires_on ? ' · expires ' + fmtDate(r.expires_on) : ''}${r.holder_listed ? ' · bank listed' : ''}`};
-  });
-  const rows = [...cois, ...receipts].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    const who = v ? v.name : 'Contractor';
+    return {path: r.file_path, name: `Insurance certificate · ${who}`, kind: 'COI', date: r.created_at || '', who,
+      sub: `${r.insurer ? r.insurer + ' · ' : ''}${r.policy_number ? 'Policy ' + r.policy_number + ' · ' : ''}${r.expires_on ? 'expires ' + fmtDate(r.expires_on) + ' · ' : ''}${r.holder_listed ? 'bank listed · ' : ''}uploaded ${fmtDate(String(r.created_at || '').slice(0, 10))}`};
+  }).sort((a, b) => a.who.localeCompare(b.who) || String(b.date).localeCompare(String(a.date)));
+  const rows = [...cois, ...receipts.sort((a, b) => String(b.date).localeCompare(String(a.date)))];
   const list = rows.map(f => `
     <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:8px">
       <div><strong>${esc(f.name)}</strong> <span class="badge">${f.kind}</span><div class="small muted">${esc(f.sub)}</div></div>
@@ -2137,7 +2140,7 @@ function renderFiles(P){
     </div>`).join('');
   $('#main').innerHTML = `
     <div class="page-h"><h2>Files</h2></div>
-    <div class="small muted" style="margin:-4px 0 12px">Receipts attach to transactions. Certificates of insurance attach to contractors.</div>
+    <div class="small muted" style="margin:-4px 0 12px">Receipts attach to transactions. Every certificate of insurance uploaded for this project is kept here, by contractor.</div>
     ${driveCard(P)}
     ${list || '<div class="empty">No files yet.</div>'}`;
 }
@@ -2801,7 +2804,7 @@ async function saveDraft(){
   try {
     const out = await savePaymentRecord(S.proj, d);
     S.txDraft = {};
-    toast(out);
+    toast(`${out} Saved to ${S.proj.project.name}.`);
     await render();
     document.querySelector('#txDraftBody [data-d=amount]')?.focus();
   } catch (e) { toast(msg(e), true); }
@@ -3019,7 +3022,26 @@ function coiSheet(vendorId){
         <label class="check"><input type="checkbox" name="holder_listed" ${cur?.holder_listed ? 'checked' : ''}> Bank Named As Certificate Holder</label>
         <label class="full">Certificate File<input type="file" name="file" accept="image/*,application/pdf"></label>
       </div>
-      <div class="small muted">A certificate file is required to mark insurance as on file.</div>`,
+      <div class="small muted coi-read">Choose the certificate PDF and the details fill in from it. Check them, then save. A certificate file is required to mark insurance as on file.</div>`,
+    // Reads the chosen PDF and fills in what it can find. Nothing is saved until you press Save.
+    onOpen: (form, d) => {
+      const inp = form.elements.file, note = d.querySelector('.coi-read');
+      inp.addEventListener('change', async () => {
+        const f = inp.files[0];
+        if (!f) return;
+        if (f.type !== 'application/pdf'){ note.textContent = 'Only PDF certificates are read automatically. Type the details in below.'; return; }
+        try {
+          const got = readCoi((await pdfTextLines(f)).join('\n'), P.project.lender);
+          if (got.insurer) form.elements.insurer.value = got.insurer;
+          if (got.expires) form.elements.expires_on.value = got.expires;
+          if (got.policy) form.elements.policy_number.value = got.policy;
+          form.elements.holder_listed.checked = got.holder;
+          note.textContent = got.insurer || got.expires
+            ? 'Filled in from the certificate. Check the insurer, expiry and policy number, then save.'
+            : 'Could not find the details in this certificate. Type them in below.';
+        } catch (e) { note.textContent = 'Could not read this file. Type the details in below.'; }
+      });
+    },
     onSubmit: async form => {
       const v = form.elements;
       const f = v.file.files[0];
@@ -3032,6 +3054,66 @@ function coiSheet(vendorId){
       }));
     }
   });
+}
+
+// Finds the insurer, the earliest policy expiry and whether the lender is the certificate holder.
+// Works on the usual ACORD certificate layout. Anything it cannot find is left for you to type.
+function readCoi(text, lender){
+  const flat = text.replace(/\s+/g, ' ');
+  // The insurer's name is found by its company suffix (Insurance Company, Ins Co, Assurance...), since the form layout separates it from the label.
+  const insMatch = flat.match(/([A-Z][A-Za-z&.' -]{2,60}?\s(?:Insurance Company|Insurance Co\.?|Ins Co\.?|Assurance Co\.?|Assurance Company|Casualty Co\.?|Casualty Company|Indemnity Co\.?|Indemnity Company|Mutual Insurance Company))\b/);
+  const insurer = insMatch ? insMatch[1].trim() : '';
+  // Each policy row shows an effective and an expiry date; the earliest expiry is the one to track.
+  const rows = [];
+  for (const m of flat.matchAll(/([A-Z0-9][A-Z0-9-]{5,})\s+\d{1,2}\/\d{1,2}\/(?:\d{4}|\d{2})\s+(\d{1,2})\/(\d{1,2})\/(\d{4}|\d{2})/g)){
+    const y = m[4].length === 2 ? '20' + m[4] : m[4];
+    rows.push({policy: m[1], expires: `${y}-${m[2].padStart(2, '0')}-${m[3].padStart(2, '0')}`});
+  }
+  // Date pairs without a policy number in front of them are still used for the expiry.
+  for (const m of flat.matchAll(/\d{1,2}\/\d{1,2}\/(?:\d{4}|\d{2})\s+(\d{1,2})\/(\d{1,2})\/(\d{4}|\d{2})/g)){
+    const y = m[3].length === 2 ? '20' + m[3] : m[3];
+    rows.push({policy: '', expires: `${y}-${m[1].padStart(2, '0')}-${m[2].padStart(2, '0')}`});
+  }
+  rows.sort((a, b) => a.expires < b.expires ? -1 : 1);
+  const expires = rows[0] ? rows[0].expires : '';
+  const policy = rows[0] ? rows[0].policy : '';
+  const holderAt = flat.search(/CERTIFICATE\s*HOLDER/i);
+  const holderText = holderAt >= 0 ? flat.slice(holderAt, holderAt + 300).toLowerCase() : '';
+  const key = (lender || '').trim().split(/\s+/)[0].toLowerCase();
+  const holder = !!(key && key.length > 2 && holderText.includes(key));
+  return {insurer, expires, policy, holder};
+}
+
+// Add or update a certificate in one step: choose the PDF, its details are read and it is saved.
+// If the insurer or expiry cannot be read, the form opens instead, so nothing is saved without an expiry date.
+function quickCoi(vendorId){
+  const P = S.proj;
+  const inp = document.createElement('input');
+  inp.type = 'file'; inp.accept = 'application/pdf,image/*';
+  inp.addEventListener('change', async () => {
+    const f = inp.files[0];
+    if (!f) return;
+    let got = {insurer: '', expires: '', policy: '', holder: false};
+    if (f.type === 'application/pdf'){
+      try { got = readCoi((await pdfTextLines(f)).join('\n'), P.project.lender); } catch (e) { /* falls through to the form */ }
+    }
+    if (!got.insurer || !got.expires){
+      toast('Could not read the insurer and expiry from this certificate. Type the details in the form.', true);
+      coiSheet(vendorId);
+      return;
+    }
+    try {
+      const path = await uploadFile(`insurance/${vendorId}/${P.project.id}`, f);
+      check(await sb.from('vendor_insurance').insert({
+        vendor_id: vendorId, project_id: P.project.id, insurer: got.insurer, policy_number: got.policy,
+        expires_on: got.expires, holder_listed: got.holder, file_path: path
+      }));
+      const v = S.vendors.find(x => x.id === vendorId);
+      toast(`Certificate saved for ${v?.name || 'this contractor'}: ${got.insurer}, expires ${fmtDate(got.expires)}. Check the details; if something is wrong, add the certificate again.`);
+      await render();
+    } catch (e) { toast(msg(e), true); }
+  });
+  inp.click();
 }
 
 // Certificate of insurance: dismiss with a reason
@@ -3338,7 +3420,7 @@ const actions = {
     await render();
   },
   'assign': () => assignSheet(),
-  'add-coi': (t, id) => coiSheet(id),
+  'add-coi': (t, id) => quickCoi(id),
   'dismiss-coi': (t, id) => dismissSheet(id),
   'new-vendor': () => vendorSheet(null),
   'open-vendor': (t, id) => vendorSheet(S.vendors.find(v => v.id === id)),
