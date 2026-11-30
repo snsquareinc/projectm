@@ -755,6 +755,7 @@ async function fetchProject(id){
     photos,
     assignedIds: new Set(check(pv).map(x => x.vendor_id)),
     insMap: latestInsMap(check(ins)),
+    insAll: check(ins),
     tasks: tk.error ? [] : (tk.data || []),
     tasksError: tk.error ? tk.error.message : ''
   };
@@ -2124,12 +2125,14 @@ function renderFiles(P){
     return {path: r.path, name: r.filename || 'Receipt', kind: 'Receipt', date: p.pay_date || '',
       sub: `${p.pay_date ? fmtDate(p.pay_date) : ''} · ${(p.vendors && p.vendors.name) || 'No contractor'} · ${money(p.amount)}`};
   });
-  const cois = Object.values(P.insMap).filter(r => r.file_path).map(r => {
+  // Every certificate uploaded for this project is kept, so older ones can still be found (grouped by contractor, newest first).
+  const cois = (P.insAll || []).filter(r => r.file_path).map(r => {
     const v = S.vendors.find(x => x.id === r.vendor_id);
-    return {path: r.file_path, name: 'Insurance certificate', kind: 'COI', date: r.expires_on || '',
-      sub: `${v ? v.name : 'Contractor'}${r.expires_on ? ' · expires ' + fmtDate(r.expires_on) : ''}${r.holder_listed ? ' · bank listed' : ''}`};
-  });
-  const rows = [...cois, ...receipts].sort((a, b) => String(b.date).localeCompare(String(a.date)));
+    const who = v ? v.name : 'Contractor';
+    return {path: r.file_path, name: `Insurance certificate · ${who}`, kind: 'COI', date: r.created_at || '', who,
+      sub: `${r.insurer ? r.insurer + ' · ' : ''}${r.policy_number ? 'Policy ' + r.policy_number + ' · ' : ''}${r.expires_on ? 'expires ' + fmtDate(r.expires_on) + ' · ' : ''}${r.holder_listed ? 'bank listed · ' : ''}uploaded ${fmtDate(String(r.created_at || '').slice(0, 10))}`};
+  }).sort((a, b) => a.who.localeCompare(b.who) || String(b.date).localeCompare(String(a.date)));
+  const rows = [...cois, ...receipts.sort((a, b) => String(b.date).localeCompare(String(a.date)))];
   const list = rows.map(f => `
     <div class="card" style="display:flex;justify-content:space-between;align-items:center;gap:12px;margin-bottom:8px">
       <div><strong>${esc(f.name)}</strong> <span class="badge">${f.kind}</span><div class="small muted">${esc(f.sub)}</div></div>
@@ -2137,7 +2140,7 @@ function renderFiles(P){
     </div>`).join('');
   $('#main').innerHTML = `
     <div class="page-h"><h2>Files</h2></div>
-    <div class="small muted" style="margin:-4px 0 12px">Receipts attach to transactions. Certificates of insurance attach to contractors.</div>
+    <div class="small muted" style="margin:-4px 0 12px">Receipts attach to transactions. Every certificate of insurance uploaded for this project is kept here, by contractor.</div>
     ${driveCard(P)}
     ${list || '<div class="empty">No files yet.</div>'}`;
 }
